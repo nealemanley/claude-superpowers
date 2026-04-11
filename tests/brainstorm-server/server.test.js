@@ -45,6 +45,26 @@ async function fetch(url) {
   });
 }
 
+async function fetchWithHeaders(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    http.get({
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: parsed.pathname + parsed.search,
+      headers
+    }, (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: data
+      }));
+    }).on('error', reject);
+  });
+}
+
 function startServer() {
   return spawn('node', [SERVER_PATH], {
     env: { ...process.env, BRAINSTORM_PORT: TEST_PORT, BRAINSTORM_DIR: TEST_DIR }
@@ -77,6 +97,11 @@ async function runTests() {
   server.stdout.on('data', (data) => { stdoutAccum += data.toString(); });
 
   const { stdout: initialStdout } = await waitForServer(server);
+
+  // Read auth token from server-info (will be undefined until auth is implemented)
+  const serverInfo = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'server-info'), 'utf-8').trim());
+  const token = serverInfo.token;
+
   let passed = 0;
   let failed = 0;
 
@@ -119,20 +144,20 @@ async function runTests() {
     console.log('\n--- HTTP Serving ---');
 
     await test('serves waiting page when no screens exist', async () => {
-      const res = await fetch(`http://localhost:${TEST_PORT}/`);
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=${token}`);
       assert.strictEqual(res.status, 200);
       assert(res.body.includes('Waiting for the agent'), 'Should show waiting message');
     });
 
     await test('injects helper.js into waiting page', async () => {
-      const res = await fetch(`http://localhost:${TEST_PORT}/`);
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=${token}`);
       assert(res.body.includes('WebSocket'), 'Should have helper.js injected');
       assert(res.body.includes('toggleSelect'), 'Should have toggleSelect from helper');
       assert(res.body.includes('brainstorm'), 'Should have brainstorm API from helper');
     });
 
     await test('returns Content-Type text/html', async () => {
-      const res = await fetch(`http://localhost:${TEST_PORT}/`);
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=${token}`);
       assert(res.headers['content-type'].includes('text/html'), 'Should be text/html');
     });
 
@@ -141,7 +166,7 @@ async function runTests() {
       fs.writeFileSync(path.join(CONTENT_DIR, 'full-doc.html'), fullDoc);
       await sleep(300);
 
-      const res = await fetch(`http://localhost:${TEST_PORT}/`);
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=${token}`);
       assert(res.body.includes('<h1>Custom Page</h1>'), 'Should contain original content');
       assert(res.body.includes('WebSocket'), 'Should still inject helper.js');
       assert(!res.body.includes('indicator-bar'), 'Should NOT wrap in frame template');
@@ -152,7 +177,7 @@ async function runTests() {
       fs.writeFileSync(path.join(CONTENT_DIR, 'fragment.html'), fragment);
       await sleep(300);
 
-      const res = await fetch(`http://localhost:${TEST_PORT}/`);
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=${token}`);
       assert(res.body.includes('indicator-bar'), 'Fragment should get indicator bar');
       assert(!res.body.includes('<!-- CONTENT -->'), 'Placeholder should be replaced');
       assert(res.body.includes('Pick a layout'), 'Fragment content should be present');
@@ -165,7 +190,7 @@ async function runTests() {
       fs.writeFileSync(path.join(CONTENT_DIR, 'newer.html'), '<h2>Newer</h2>');
       await sleep(300);
 
-      const res = await fetch(`http://localhost:${TEST_PORT}/`);
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=${token}`);
       assert(res.body.includes('Newer'), 'Should serve newest file');
     });
 
@@ -174,21 +199,100 @@ async function runTests() {
       fs.writeFileSync(path.join(CONTENT_DIR, 'data.json'), '{"not": "html"}');
       await sleep(300);
 
-      const res = await fetch(`http://localhost:${TEST_PORT}/`);
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=${token}`);
       assert(res.body.includes('Newer'), 'Should still serve newest HTML');
       assert(!res.body.includes('"not"'), 'Should not serve JSON');
     });
 
     await test('returns 404 for non-root paths', async () => {
-      const res = await fetch(`http://localhost:${TEST_PORT}/other`);
+      const res = await fetch(`http://localhost:${TEST_PORT}/other?token=${token}`);
       assert.strictEqual(res.status, 404);
+    });
+
+    // ========== Token Authentication ==========
+    console.log('\n--- Token Authentication ---');
+
+    await test('server-info contains token field (64-char hex)', async () => {
+      assert(token, 'server-info should contain a token field');
+      assert.strictEqual(typeof token, 'string', 'token should be a string');
+      assert.strictEqual(token.length, 64, 'token should be 64 characters (32 bytes hex)');
+      assert(/^[0-9a-f]{64}$/.test(token), 'token should be a hex string');
+    });
+
+    await test('returns 401 for HTTP request without token', async () => {
+      const res = await fetch(`http://localhost:${TEST_PORT}/`);
+      assert.strictEqual(res.status, 401, 'Should return 401 without token');
+    });
+
+    await test('returns 401 for HTTP request with invalid token', async () => {
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=invalid-token-value`);
+      assert.strictEqual(res.status, 401, 'Should return 401 with invalid token');
+    });
+
+    await test('returns 200 for HTTP request with valid token via query param', async () => {
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=${token}`);
+      assert.strictEqual(res.status, 200, 'Should return 200 with valid token');
+    });
+
+    await test('returns 200 for HTTP request with valid token via Authorization header', async () => {
+      const res = await fetchWithHeaders(`http://localhost:${TEST_PORT}/`, {
+        'Authorization': `Bearer ${token}`
+      });
+      assert.strictEqual(res.status, 200, 'Should return 200 with Bearer token');
+    });
+
+    await test('returns 401 for /files/ without token', async () => {
+      const testFile = path.join(CONTENT_DIR, 'auth-test.png');
+      fs.writeFileSync(testFile, 'fake-image-data');
+      const res = await fetch(`http://localhost:${TEST_PORT}/files/auth-test.png`);
+      assert.strictEqual(res.status, 401, 'Should return 401 for /files/ without token');
+    });
+
+    await test('rejects WebSocket upgrade without token', async () => {
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      await new Promise((resolve, reject) => {
+        ws.on('open', () => reject(new Error('Should not connect without token')));
+        ws.on('unexpected-response', (req, res) => {
+          assert.strictEqual(res.statusCode, 401, 'Should return 401 for WS without token');
+          resolve();
+        });
+        ws.on('error', () => resolve()); // Connection refused is also acceptable
+      });
+    });
+
+    await test('rejects WebSocket upgrade with invalid token', async () => {
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}/?token=bad-token`);
+      await new Promise((resolve, reject) => {
+        ws.on('open', () => reject(new Error('Should not connect with invalid token')));
+        ws.on('unexpected-response', (req, res) => {
+          assert.strictEqual(res.statusCode, 401, 'Should return 401 for WS with invalid token');
+          resolve();
+        });
+        ws.on('error', () => resolve());
+      });
+    });
+
+    await test('accepts WebSocket upgrade with valid token', async () => {
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
+      await new Promise((resolve, reject) => {
+        ws.on('open', resolve);
+        ws.on('error', reject);
+      });
+      ws.close();
+    });
+
+    await test('injects auth-token meta tag into served HTML', async () => {
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=${token}`);
+      assert.strictEqual(res.status, 200);
+      assert(res.body.includes('<meta name="auth-token"'), 'Should contain auth-token meta tag');
+      assert(res.body.includes(`content="${token}"`), 'Meta tag should contain the server token');
     });
 
     // ========== WebSocket Communication ==========
     console.log('\n--- WebSocket Communication ---');
 
     await test('accepts WebSocket upgrade on /', async () => {
-      const ws = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
       await new Promise((resolve, reject) => {
         ws.on('open', resolve);
         ws.on('error', reject);
@@ -198,7 +302,7 @@ async function runTests() {
 
     await test('relays user events to stdout with source field', async () => {
       stdoutAccum = '';
-      const ws = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
       await new Promise(resolve => ws.on('open', resolve));
 
       ws.send(JSON.stringify({ type: 'click', text: 'Test Button' }));
@@ -214,7 +318,7 @@ async function runTests() {
       const eventsFile = path.join(STATE_DIR, 'events');
       if (fs.existsSync(eventsFile)) fs.unlinkSync(eventsFile);
 
-      const ws = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
       await new Promise(resolve => ws.on('open', resolve));
 
       ws.send(JSON.stringify({ type: 'click', choice: 'b', text: 'Option B' }));
@@ -232,7 +336,7 @@ async function runTests() {
       const eventsFile = path.join(STATE_DIR, 'events');
       if (fs.existsSync(eventsFile)) fs.unlinkSync(eventsFile);
 
-      const ws = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
       await new Promise(resolve => ws.on('open', resolve));
 
       ws.send(JSON.stringify({ type: 'hover', text: 'Something' }));
@@ -244,8 +348,8 @@ async function runTests() {
     });
 
     await test('handles multiple concurrent WebSocket clients', async () => {
-      const ws1 = new WebSocket(`ws://localhost:${TEST_PORT}`);
-      const ws2 = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      const ws1 = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
+      const ws2 = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
       await Promise.all([
         new Promise(resolve => ws1.on('open', resolve)),
         new Promise(resolve => ws2.on('open', resolve))
@@ -270,7 +374,7 @@ async function runTests() {
     });
 
     await test('cleans up closed clients from broadcast list', async () => {
-      const ws1 = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      const ws1 = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
       await new Promise(resolve => ws1.on('open', resolve));
       ws1.close();
       await sleep(100);
@@ -282,7 +386,7 @@ async function runTests() {
     });
 
     await test('handles malformed JSON from client gracefully', async () => {
-      const ws = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
       await new Promise(resolve => ws.on('open', resolve));
 
       // Send invalid JSON — server should not crash
@@ -290,7 +394,7 @@ async function runTests() {
       await sleep(300);
 
       // Verify server is still responsive
-      const res = await fetch(`http://localhost:${TEST_PORT}/`);
+      const res = await fetch(`http://localhost:${TEST_PORT}/?token=${token}`);
       assert.strictEqual(res.status, 200, 'Server should still be running');
       ws.close();
     });
@@ -299,7 +403,7 @@ async function runTests() {
     console.log('\n--- File Watching ---');
 
     await test('sends reload on new .html file', async () => {
-      const ws = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
       await new Promise(resolve => ws.on('open', resolve));
 
       let gotReload = false;
@@ -319,7 +423,7 @@ async function runTests() {
       fs.writeFileSync(filePath, '<h2>Original</h2>');
       await sleep(500);
 
-      const ws = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
       await new Promise(resolve => ws.on('open', resolve));
 
       let gotReload = false;
@@ -335,7 +439,7 @@ async function runTests() {
     });
 
     await test('does NOT send reload for non-.html files', async () => {
-      const ws = new WebSocket(`ws://localhost:${TEST_PORT}`);
+      const ws = new WebSocket(`ws://localhost:${TEST_PORT}/?token=${token}`);
       await new Promise(resolve => ws.on('open', resolve));
 
       let gotReload = false;
