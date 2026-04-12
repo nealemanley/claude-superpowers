@@ -26,7 +26,7 @@ Thanks!
 
 ## Installation
 
-**Note:** Installation differs by platform. Claude Code or Cursor have built-in plugin marketplaces. Codex and OpenCode require manual setup.
+**Note:** Installation differs by platform. Claude Code, Cursor, and Factory Droid have built-in plugin marketplaces. Codex and OpenCode require manual setup.
 
 ### Claude Code Official Marketplace
 
@@ -99,6 +99,20 @@ To update:
 
 ```bash
 gemini extensions update superpowers
+```
+
+### Factory Droid
+
+In Droid, register the marketplace:
+
+```bash
+droid plugin marketplace add https://github.com/obra/superpowers
+```
+
+Then install:
+
+```bash
+droid plugin install superpowers@superpowers
 ```
 
 ### Verify Installation
